@@ -134,6 +134,49 @@ import Testing
         #expect(v["/keypoint/slideshow/currentslide"] == [.int(7)])
     }
 
+    /// The app quit, or the presentation closed, in the middle of a show.
+    @Test func showStateEndsWhenThePresentationGoesAway() {
+        let pub = FeedbackPublisher(prefix: Router.keypointPrefix)
+        _ = pub.update(snapshot(slide: 2), context: allCaps)
+        let v = values(pub.update(.empty, context: allCaps))
+        #expect(v["/keypoint/slideshow/state"] == [.string("edit")])
+    }
+
+    /// Clients clear show values on slideshow_end, so a show right after another resends them all.
+    @Test func nextShowRightAfterAnotherIsSentInFull() {
+        let pub = FeedbackPublisher(prefix: Router.keypointPrefix)
+        _ = pub.update(snapshot(slide: 1), context: allCaps)
+        var other = snapshot(slide: 1)
+        other.presentations[0].name = "Other.pptx"
+        other.activePresentation = "Other.pptx"
+        other.show?.presentationName = "Other.pptx"
+        let v = values(pub.update(other, context: allCaps))
+        #expect(v["/keypoint/slideshow/currentslide"] == [.int(1)])
+        #expect(v["/keypoint/slideshow/state"] == [.string("running")])
+    }
+
+    @Test func unknownBuildsAreCleared() {
+        let pub = FeedbackPublisher(prefix: Router.keypointPrefix)
+        _ = pub.update(snapshot(slide: 1, build: 1), context: allCaps)
+        var unknown = snapshot(slide: 2)
+        unknown.show?.buildCount = nil
+        let v = values(pub.update(unknown, context: allCaps))
+        #expect(v["/keypoint/slideshow/builds/count"] == [.string("")])
+        #expect(v["/keypoint/slideshow/builds/remaining"] == [.string("")])
+        #expect(v["/keypoint/slideshow/builds/position"] == [.int(0)])
+        // OSCPoint clients don't expect text there.
+        let compatible = values(FeedbackPublisher().stateMessages(unknown, context: allCaps))
+        #expect(compatible["/oscpoint/slideshow/builds/count"] == nil)
+    }
+
+    @Test func noEventsForWhatHappenedWhileNobodyListened() {
+        let pub = FeedbackPublisher()
+        _ = pub.update(snapshot(slide: 1), context: allCaps)
+        pub.reset()
+        let sent = pub.update(snapshot(slide: 1, show: false), context: allCaps).map(\.address)
+        #expect(!sent.contains("/oscpoint/v2/event") && sent.contains("/oscpoint/presentation/name"))
+    }
+
     @Test func utf8TruncationKeepsCharactersWhole() {
         let data = Data("aé".utf8) // 61 C3 A9
         #expect(FeedbackPublisher.truncateUTF8(data, to: 2) == Data("a".utf8))

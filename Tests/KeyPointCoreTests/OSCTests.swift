@@ -86,6 +86,10 @@ import Testing
         #expect(OSCArgument.float(4.6).intValue == 5)
         #expect(OSCArgument.string(" 12 ").intValue == 12)
         #expect(OSCArgument.double(.nan).intValue == nil)
+        // Too big for Int: not a number we can use, and it mustn't crash the app.
+        #expect(OSCArgument.float(1e30).intValue == nil)
+        #expect(OSCArgument.double(-1e300).intValue == nil)
+        #expect(OSCArgument.float(.infinity).intValue == nil)
         #expect(OSCArgument.int(3).doubleValue == 3)
         #expect(OSCArgument.blob(Data("abc".utf8)).textValue == "abc")
     }

@@ -67,6 +67,9 @@ public final class Engine {
     private var tasks: [Task<Void, Never>] = []
     private var snapshots: [BackendKind: BackendSnapshot] = [:]
     private var lastPolled: [BackendKind: Date] = [:]
+    /// What went wrong the last time each app was polled, if it did.
+    private var pollErrors: [BackendKind: BackendError] = [:]
+    private var lastListenAttempt = Date.distantPast
     private var pollInFlight = false
     private var pollAgain = false
     private var perfectCue: PerfectCueClient?
@@ -78,6 +81,8 @@ public final class Engine {
     public var absentInterval: Duration = .seconds(2)
     /// How often to check a backend that isn't selected, to notice a show starting there.
     public var backgroundCheckInterval: TimeInterval = 2
+    /// How often to try the listen port again while another app has it.
+    public var listenRetryInterval: TimeInterval = 5
 
     /// `replySink` sends replies to KeyPoint controllers; by default the listening socket.
     public init(backends: [any SlideBackend], settings: Settings, sink: any FeedbackSink,
@@ -137,6 +142,7 @@ public final class Engine {
     }
 
     private func startListening() {
+        lastListenAttempt = Date()
         do {
             try listener.start(port: settings.listenPort, localOnly: settings.localOnly) { [weak self] data, peer in
                 Task { @MainActor in self?.receive(data, from: peer) }
@@ -144,9 +150,14 @@ public final class Engine {
             listenError = nil
             record("Listening on \(settings.localOnly ? "127.0.0.1" : "all interfaces"), port \(settings.listenPort)")
         } catch {
+            if listenError != "\(error)" { record("Can't listen: \(error)", error: true) }
             listenError = "\(error)"
-            record("Can't listen: \(error)", error: true)
         }
+    }
+
+    /// Starts listening once whatever had the port lets go of it.
+    private func retryListening() {
+        if isRunning, listenError != nil, Date().timeIntervalSince(lastListenAttempt) >= listenRetryInterval { startListening() }
     }
 
     public func update(_ change: (inout Settings) -> Void) {
@@ -196,9 +207,18 @@ public final class Engine {
                 record("Unknown address \(message.address)", error: true)
                 continue
             }
-            if !settings.actionsEnabled, command != .setActionsEnabled(true) {
+            // Answered right away, even with actions or feedback off or a slow command running:
+            // controllers use it to tell whether KeyPoint is there.
+            if command == .ping {
+                if let peer { reply(OSCMessage(Router.keypointPrefix + "/pong", [.string(version)]), to: peer) }
                 continue
             }
+            // Applied on arrival, so it covers the messages right behind it (e.g. in the same bundle).
+            if case .setActionsEnabled(let on) = command {
+                update { $0.actionsEnabled = on }
+                continue
+            }
+            guard settings.actionsEnabled else { continue }
             // Checked on arrival, so a command can't slip through if the setting changes while it's queued.
             if command.needsFileAccess && !settings.fileAccessEnabled {
                 record("Blocked \(message.address): file access is off (enable it in the menu on this Mac)", error: true)
@@ -212,8 +232,8 @@ public final class Engine {
 
     private func execute(_ command: Command, from peer: UDPPeer?) async {
         switch command {
-        case .setActionsEnabled(let on):
-            update { $0.actionsEnabled = on }
+        case .ping, .setActionsEnabled:
+            break // handled on arrival, in `receive`
         case .setFeedbacksEnabled(let on):
             update { $0.feedbacksEnabled = on }
             if on { invalidateFeedback(); requestPoll() }
@@ -228,11 +248,6 @@ public final class Engine {
             await openFile(named: name)
         case .filesClose(let name, let mode):
             await perform(.closePresentation(name: name, mode: mode))
-        case .ping:
-            if let peer {
-                send([OSCMessage(Router.keypointPrefix + "/pong", [.string(version)])],
-                     to: [FeedbackTarget(host: peer.host, port: peer.port, viaListener: true)])
-            }
         case .selectApp(let mode):
             update { $0.backendMode = mode }
             requestPoll()
@@ -507,6 +522,7 @@ public final class Engine {
         pollInFlight = true
         defer { pollInFlight = false }
         checkKeyboardPermission()
+        retryListening()
         repeat {
             pollAgain = false
             await pollBackgroundBackends()
@@ -516,6 +532,7 @@ public final class Engine {
                 record("Using \(chosen?.kind.appName ?? "no app")")
             }
             snapshot = await poll(chosen)
+            clearResolvedAuthorizationError()
             if settings.feedbacksEnabled {
                 var context = FeedbackContext(capabilities: chosen?.capabilities ?? [])
                 context.filesEnabled = settings.fileAccessEnabled
@@ -530,11 +547,13 @@ public final class Engine {
                     let publisher = publishers[format]!
                     let targets = feedbackTargets(for: format)
                     guard !targets.isEmpty else {
-                        publisher.invalidate() // whoever appears next gets the full state
+                        publisher.reset() // whoever appears next gets the full state
                         continue
                     }
                     send(publisher.update(snapshot, context: context), to: targets)
                 }
+            } else {
+                publishers.values.forEach { $0.reset() }
             }
         } while pollAgain
     }
@@ -545,6 +564,7 @@ public final class Engine {
         for backend in backends where backend.kind != activeBackend {
             guard backend.isAppRunning() else {
                 snapshots[backend.kind] = nil
+                pollErrors[backend.kind] = nil
                 continue
             }
             if let last = lastPolled[backend.kind], Date().timeIntervalSince(last) < backgroundCheckInterval { continue }
@@ -553,15 +573,20 @@ public final class Engine {
     }
 
     private func poll(_ backend: (any SlideBackend)?) async -> BackendSnapshot {
-        guard let backend, backend.isAppRunning() else { return .empty }
+        guard let backend else { return .empty }
+        guard backend.isAppRunning() else {
+            pollErrors[backend.kind] = nil
+            return .empty
+        }
         lastPolled[backend.kind] = Date()
         do {
             let snap = try await backend.poll()
             snapshots[backend.kind] = snap
-            if lastError == .notAuthorized { lastError = nil }
+            pollErrors[backend.kind] = nil
             return snap
         } catch let error as BackendError {
-            if lastError != error { record("\(backend.kind.appName): \(error)", error: true) }
+            if pollErrors[backend.kind] != error { record("\(backend.kind.appName): \(error)", error: true) }
+            pollErrors[backend.kind] = error
             lastError = error
             // A script error or timeout (e.g. the app showing a dialog) is usually transient:
             // keep reporting the last known state rather than "nothing open".
@@ -573,7 +598,22 @@ public final class Engine {
         return .empty
     }
 
+    /// "Not authorized" shows a warning in the menu bar until every app KeyPoint may use answers
+    /// again. The other app answering doesn't clear it.
+    private func clearResolvedAuthorizationError() {
+        guard lastError == .notAuthorized else { return }
+        let denied = pollErrors.contains { kind, error in
+            error == .notAuthorized && (settings.backendMode == .auto || settings.backendMode.rawValue == kind.rawValue)
+        }
+        if !denied { lastError = nil }
+    }
+
     // MARK: Sending
+
+    /// Answers a KeyPoint controller from the listening socket.
+    private func reply(_ message: OSCMessage, to peer: UDPPeer) {
+        transmit([message], to: [FeedbackTarget(host: peer.host, port: peer.port, viaListener: true)])
+    }
 
     private func invalidateFeedback() {
         publishers.values.forEach { $0.invalidate() }
@@ -632,7 +672,11 @@ public final class Engine {
     }
 
     private func send(_ messages: [OSCMessage], to targets: [FeedbackTarget]) {
-        guard settings.feedbacksEnabled, !messages.isEmpty else { return }
+        guard settings.feedbacksEnabled else { return }
+        transmit(messages, to: targets)
+    }
+
+    private func transmit(_ messages: [OSCMessage], to targets: [FeedbackTarget]) {
         for message in messages {
             let data = OSCEncoder.encode(message)
             for target in targets {
@@ -653,6 +697,7 @@ public final class Engine {
         } else {
             Self.logger.notice("\(text, privacy: .public)")
         }
+        if error, let last = log.last, last.isError, last.text == text { return } // repeats would push the rest out of the menu's list
         log.append(LogEntry(text: text, isError: error))
         if log.count > 200 { log.removeFirst(log.count - 200) }
     }

@@ -100,3 +100,14 @@ These came up during implementation and are handled in the backends:
 ## Keynote 15 (Creator Studio)
 
 Checked 2026-11-14 with Keynote 15.4. Applies to every 15.x: the first Mac release of 15 was 15.1 (Jan 2026, no 15.0 on the Mac), already the new app, and the old app ended at 14.5. It installs as a separate app, "Keynote Creator Studio.app", with a new bundle ID, `com.apple.Keynote` (14 and earlier: `com.apple.iWork.Keynote`), and can sit beside an older Keynote. Its scripting dictionary is the same as 14.5's apart from one new transition (radial wipe), and its saved files parse as before. KeyPoint drives whichever is running, the one frontmost most recently if both are. Automation is granted per app, so 15 asks again.
+
+## Findings from the 2026-12-21 bug hunt
+
+Checked live with Keynote 14 (`com.apple.iWork.Keynote`) and PowerPoint, macOS 26.6:
+
+- **Keynote, black or white screen**: a real key press only brings the slide back. A scripted `show next` doesn't: the screen stays black, builds run unseen up to the slide's last one, and then the show doesn't move on. `show slide N` moves but stays black too. (The spike's "the next `show next` only un-blanks" is wrong.) So KeyPoint presses the key itself before moving. Navigation keys posted straight to Keynote's process are ignored, unlike `b` and `w`; to test a clicker, post them system-wide with Keynote in front.
+- **Keynote**: `start` during a show fails ("Document is already playing", -1708). Use `show slide N`.
+- **PowerPoint, "End of slide show" screen**: `slide index of slide of view` gives `missing value`, not an error, and `slide state` is done.
+- **PowerPoint, black screen**: `go to next slide` runs the next build and clears the screen.
+- **`NSRunningApplication.runningApplications(withBundleIdentifier:)` can briefly return nothing for an app that's running**, inside KeyPoint during a Keynote show, when another process has just launched or quit (8 times in a 37 s test). Commands sent then were dropped. `AppMonitor` checks the process itself before believing it.
+- **`unzip`** treats the archive's name as a pattern ("Show [12].pptx" reads "Show 1.pptx"), and `unzip -Z1` turns non-ASCII names into "?".

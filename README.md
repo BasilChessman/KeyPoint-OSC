@@ -233,7 +233,7 @@ KeyPoint replies to each module connection at the address and port it sends from
 ## Troubleshooting
 
 - **Nothing happens and the menu icon shows a warning triangle**: Automation was denied. Open System Settings > Privacy & Security > Automation and enable PowerPoint/Keynote under KeyPoint OSC.
-- **"Can't listen"**: another app (for example OSCPoint in a VM, or a second copy of KeyPoint) is using port 35551. Change the listen port, or quit the other app.
+- **"Can't listen"**: another app (for example OSCPoint in a VM, or a second copy of KeyPoint) is using port 35551. Change the listen port, or quit the other app: KeyPoint tries the port again every few seconds.
 - **No feedback in Companion**: check the feedback host and port, and that the Companion machine's firewall allows UDP 35550. The **Activity** list in the menu shows errors.
 - **Keynote next/previous brings Keynote to the front**: Keynote only accepts these when it's frontmost. Turn off "Allow bringing the app to the front" to stop this; next/previous then fail while Keynote is in the background.
 - **PowerPoint go-to-slide flickers**: PowerPoint for Mac can't jump within a running show by script, so KeyPoint restarts the show at that slide. Grant Accessibility so the rest of the deck stays reachable afterwards.

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import os
 
 /// Tracks which presentation apps are running and when each was last frontmost.
 /// Checking `NSRunningApplication` never launches an app, unlike AppleScript `tell`.
@@ -9,6 +10,9 @@ public final class AppMonitor: @unchecked Sendable {
     private let lock = NSLock()
     private var activations: [String: Date] = [:]
     private var observer: NSObjectProtocol?
+    /// The last instance found of each app, and its executable.
+    private var known: [String: (app: NSRunningApplication, path: String)] = [:]
+    private static let logger = Logger(subsystem: "org.keypointosc.KeyPointOSC", category: "monitor")
 
     private init() {
         observer = NSWorkspace.shared.notificationCenter.addObserver(
@@ -23,8 +27,38 @@ public final class AppMonitor: @unchecked Sendable {
         }
     }
 
+    /// macOS's lookup can briefly come back empty while some other process launches or quits
+    /// (seen during Keynote shows), and a Next sent at that moment would be dropped. So an app
+    /// that was there counts as running until its process is gone.
     public func runningApp(_ bundleID: String) -> NSRunningApplication? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first { !$0.isTerminated }
+        let found = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first { !$0.isTerminated }
+        return resolve(found, bundleID: bundleID)
+    }
+
+    func resolve(_ found: NSRunningApplication?, bundleID: String) -> NSRunningApplication? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let found {
+            if known[bundleID]?.app.processIdentifier != found.processIdentifier {
+                known[bundleID] = Self.executable(of: found.processIdentifier).map { (found, $0) }
+            }
+            return found
+        }
+        guard let last = known[bundleID] else { return nil }
+        // Compare the executable too, in case the process ID has been reused.
+        guard Self.executable(of: last.app.processIdentifier) == last.path else {
+            known[bundleID] = nil
+            return nil
+        }
+        Self.logger.info("Lookup of \(bundleID, privacy: .public) came back empty, but it's still running")
+        return last.app
+    }
+
+    /// The executable of a live process, nil if it has exited.
+    static func executable(of pid: pid_t) -> String? {
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        return length > 0 ? String(decoding: buffer.prefix(Int(length)), as: UTF8.self) : nil
     }
 
     public func isRunning(_ bundleID: String) -> Bool {

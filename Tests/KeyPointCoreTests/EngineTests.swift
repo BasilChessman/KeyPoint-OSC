@@ -18,7 +18,11 @@ final class MockBackend: SlideBackend, @unchecked Sendable {
 
     func isAppRunning() -> Bool { running }
     func lastActivated() -> Date? { activated }
-    func poll() async throws -> BackendSnapshot { snapshot }
+    var pollError: BackendError?
+    func poll() async throws -> BackendSnapshot {
+        if let pollError { throw pollError }
+        return snapshot
+    }
     func perform(_ action: SlideAction, options: BackendOptions) async throws { performed.append(action) }
     private(set) var clicker: [Bool] = []
     private(set) var clickSources: [ClickSource] = []
@@ -176,6 +180,69 @@ final class RecordingSink: FeedbackSink, @unchecked Sendable {
         #expect(engine.settings.backendMode == .keynote)
     }
 
+    /// The Companion module shows "no reply" without a pong, though KeyPoint is there.
+    @Test func pingIsAnsweredWhileActionsAndFeedbackAreOff() async throws {
+        let engine = makeEngine {
+            $0.actionsEnabled = false
+            $0.feedbacksEnabled = false
+        }
+        engine.start()
+        defer { engine.stop() }
+        try await send(engine, "/keypoint/ping")
+        #expect(sink.sent.map(\.message.address) == ["/keypoint/pong"])
+    }
+
+    @Test func enableCoversTheMessagesRightBehindIt() async throws {
+        let engine = makeEngine { $0.actionsEnabled = false }
+        engine.start()
+        defer { engine.stop() }
+        let bundle = OSCPacket.bundle(timeTag: 1, elements: ["next", "actions/enable", "previous", "actions/disable", "next"]
+            .map { .message(OSCMessage("/keypoint/" + $0)) })
+        engine.receive(OSCEncoder.encode(bundle), from: peer)
+        try await eventually { !backend.performed.isEmpty }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(backend.performed == [.previous])
+    }
+
+    /// One app denied, the other answering: the warning stays and the log isn't flooded.
+    @Test func deniedAppKeepsItsWarning() async {
+        let keynote = MockBackend(.keynote)
+        backend.activated = .distantPast
+        keynote.activated = Date()
+        backend.pollError = .notAuthorized
+        let engine = Engine(backends: [backend, keynote], settings: Settings(), sink: sink, replySink: sink)
+        engine.backgroundCheckInterval = 0
+        for _ in 0..<4 { await engine.pollOnce() }
+        #expect(engine.activeBackend == .keynote)
+        #expect(engine.lastError == .notAuthorized)
+        #expect(engine.log.filter(\.isError).count == 1)
+        backend.pollError = nil
+        await engine.pollOnce()
+        #expect(engine.lastError == nil)
+        backend.pollError = .notAuthorized
+        await engine.pollOnce()
+        #expect(engine.lastError == .notAuthorized)
+        backend.running = false // quit
+        await engine.pollOnce()
+        #expect(engine.lastError == nil)
+    }
+
+    @Test func listensOnceThePortIsFree() async throws {
+        let engine = makeEngine()
+        engine.listenRetryInterval = 0.1
+        engine.idleInterval = .milliseconds(50)
+        let other = UDPListener()
+        try other.start(port: engine.settings.listenPort, localOnly: false) { _, _ in }
+        engine.start()
+        defer { engine.stop() }
+        #expect(engine.listenError != nil)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(engine.log.filter { $0.text.hasPrefix("Can't listen") }.count == 1)
+        other.stop()
+        try await eventually { engine.listenError == nil }
+        #expect(engine.listenError == nil)
+    }
+
     @Test func noFeedbackWhenDisabled() async throws {
         let engine = makeEngine { $0.feedbacksEnabled = false }
         engine.start()
@@ -233,6 +300,36 @@ final class RecordingSink: FeedbackSink, @unchecked Sendable {
         let (data, peer) = try #require(await iterator.next())
         #expect(data == big)
         #expect(peer.host == "127.0.0.1")
+    }
+}
+
+@Suite struct UDPSenderNameTests {
+    @Test func numericHosts() {
+        #expect(UDPSender.isNumeric("127.0.0.1") && UDPSender.isNumeric("::1"))
+        #expect(!UDPSender.isNumeric("localhost") && !UDPSender.isNumeric("mac.local"))
+    }
+
+    /// A name is looked up in the background; what was sent meanwhile still arrives, in order.
+    @Test func sendsToANameOnceItIsLookedUp() async throws {
+        let listener = UDPListener()
+        let port = UInt16.random(in: 40000...60000)
+        let received = AsyncStream<Data>.makeStream()
+        try listener.start(port: port, localOnly: false) { data, _ in received.continuation.yield(data) }
+        defer { listener.stop() }
+        let sender = UDPSender(resolvesInBackground: true)
+        for i in 0..<3 { try sender.send(Data([UInt8(i)]), to: "localhost", port: port) }
+        var iterator = received.stream.makeAsyncIterator()
+        for i in 0..<3 { #expect(await iterator.next() == Data([UInt8(i)])) }
+        try sender.send(Data([9]), to: "localhost", port: port)
+        #expect(await iterator.next() == Data([9]))
+    }
+
+    /// A `.local` name that's gone takes 5 s to fail, which mustn't hold up the caller.
+    @Test func unknownNameDoesNotBlock() throws {
+        let sender = UDPSender(resolvesInBackground: true)
+        let start = Date()
+        for _ in 0..<20 { try? sender.send(Data([1]), to: "keypoint-no-such-host.local", port: 9) }
+        #expect(Date().timeIntervalSince(start) < 1)
     }
 }
 

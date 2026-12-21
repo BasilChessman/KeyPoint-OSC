@@ -37,6 +37,8 @@ public final class KeynoteBackend: SlideBackend, @unchecked Sendable {
 
     // Touched only on `worker`'s queue.
     private var overlay = ScreenOverlay.none
+    /// Stands in for sending a key press to Keynote (tests).
+    var keySender: ((CGKeyCode) -> Bool)?
     private var tracker = KeynoteBuildTracker()
     private var lastSlide: Int?
     /// Slide whose movie was last looked up, and the estimate for it (nil: no movie).
@@ -166,9 +168,19 @@ public final class KeynoteBackend: SlideBackend, @unchecked Sendable {
             break
         }
         switch action {
+        case .gotoFirst, .gotoLast, .gotoSlide, .startShow, .startFromCurrent:
+            try clearOverlay(options: options)
+        default:
+            break
+        }
+        switch action {
         case .next, .previous:
             let forward = action == .next
             let sent = Date()
+            if try clearOverlay(options: options) { // like a key press in Keynote: only brings the slide back
+                _ = isSameClick(forward: forward, at: sent, source: .keypoint)
+                break
+            }
             let (before, after) = try step(forward ? "show next" : "show previous", options: options)
             if isSameClick(forward: forward, at: sent, source: .keypoint) {
                 noteOrdinal(after, at: Date())
@@ -176,11 +188,10 @@ public final class KeynoteBackend: SlideBackend, @unchecked Sendable {
                 let build = tracker.stepped(forward: forward, sameSlide: before == after && before > 0)
                 noteStep(forward: forward, before: before, after: after, at: sent, build: build)
             }
-            overlay = .none // any navigation key clears Keynote's black/white screen
         case .gotoFirst:
-            try requireShow(KeynoteScripts.showSlide("1"))
+            try requireShow(KeynoteScripts.showSlide("1", visible: true))
         case .gotoLast:
-            try requireShow(KeynoteScripts.showSlide("(count of slides of d)"))
+            try requireShow(KeynoteScripts.showSlide("(count of slides of d)", visible: true))
         case .gotoSlide(let n):
             // `n` is the number Keynote shows, which counts visible slides only.
             if try script(KeynoteScripts.isPlaying) == "true" {
@@ -190,9 +201,9 @@ public final class KeynoteBackend: SlideBackend, @unchecked Sendable {
             }
         case .hideSlide(let n), .unhideSlide(let n):
             let hide = if case .hideSlide = action { true } else { false }
-            _ = try script(KeynoteScripts.setSkipped(slide: n, skipped: hide))
+            if try script(KeynoteScripts.setSkipped(slide: n, skipped: hide)) == "RANGE" { throw BackendError.notFound("slide \(n)") }
         case .startShow(let from):
-            _ = try script(KeynoteScripts.start(from: from.map(String.init) ?? "1", visible: from != nil))
+            _ = try script(KeynoteScripts.start(from: from.map(String.init) ?? "1", visible: true))
             tracker.reset()
             mediaSlide = nil // a restart replays the movie
         case .startFromCurrent:
@@ -245,8 +256,10 @@ public final class KeynoteBackend: SlideBackend, @unchecked Sendable {
         let wait = 0.2 - Date().timeIntervalSince(time)
         if wait > 0 { Thread.sleep(forTimeInterval: wait) }
         guard let after = Int(try script(KeynoteScripts.currentOrdinal)), after > 0 else { return }
-        let build = tracker.stepped(forward: forward, sameSlide: before == after)
+        let covered = overlay != .none
         overlay = .none // any navigation key clears Keynote's black/white screen
+        if covered, before == after { return noteOrdinal(after, at: Date()) } // and does nothing else
+        let build = tracker.stepped(forward: forward, sameSlide: before == after)
         noteStep(forward: forward, before: before, after: after, at: time, build: build)
         // A poll may have seen the new slide first: it arrived at the press, not at that poll.
         if before != after, mediaOrdinal == after {
@@ -308,11 +321,26 @@ public final class KeynoteBackend: SlideBackend, @unchecked Sendable {
         if try script(source) == "NOSHOW" { throw BackendError.noShow }
     }
 
+    /// Takes away a black or white screen before moving the show; false if there was none.
+    /// Scripted steps don't do that (unlike keys): the screen stays black while builds run unseen,
+    /// up to the slide's last one, and then the show doesn't move on.
+    @discardableResult
+    private func clearOverlay(options: BackendOptions) throws -> Bool {
+        guard overlay != .none else { return false }
+        guard try script(KeynoteScripts.isPlaying) == "true" else {
+            overlay = .none
+            return false
+        }
+        try setOverlay(overlay, on: false, keyCode: overlay == .black ? 11 : 13, options: options)
+        return true
+    }
+
     /// Keynote toggles black/white with a key press and can't report the state, so we
     /// track it ourselves. It drifts if someone presses keys on the Mac.
     private func setOverlay(_ target: ScreenOverlay, on: Bool?, keyCode: CGKeyCode, options: BackendOptions) throws {
         guard try script(KeynoteScripts.isPlaying) == "true" else { throw BackendError.noShow }
-        guard options.uiScriptingAllowed, let pid = monitor?.runningApp(bundleIdentifier)?.processIdentifier else {
+        let pid = monitor?.runningApp(bundleIdentifier)?.processIdentifier
+        guard options.uiScriptingAllowed, let send = keySender ?? pid.map({ pid in { Accessibility.sendKey($0, to: pid) } }) else {
             throw BackendError.needsAccessibility
         }
         let turnOn = on ?? (overlay != target)
@@ -326,7 +354,7 @@ public final class KeynoteBackend: SlideBackend, @unchecked Sendable {
             presses.append(keyCode)
         }
         for key in presses {
-            guard Accessibility.sendKey(key, to: pid) else { throw BackendError.needsAccessibility }
+            guard send(key) else { throw BackendError.needsAccessibility }
             Thread.sleep(forTimeInterval: 0.05)
         }
         overlay = turnOn ? target : .none
@@ -735,7 +763,12 @@ enum KeynoteScripts {
         \(mapVisible(visible))
         if n < 1 then set n to 1
         if n > (count of slides of d) then set n to count of slides of d
-        start d from slide n of d
+        if playing then
+            -- "start" fails during a show ("Document is already playing").
+            show slide n of d
+        else
+            start d from slide n of d
+        end if
         """
     }
 

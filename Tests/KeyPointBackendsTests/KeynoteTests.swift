@@ -379,6 +379,7 @@ struct LiveKeynoteMediaTests {
                 return ["D\(us)Deck.key\(us)\(deck)\(us)true\(us)\(skipped)", "F\(us)Deck.key", "S\(us)\(ordinal)\(us)"]
                     .joined(separator: rs)
             }
+            if source.contains(KeynoteScripts.isPlaying) { return "true" }
             if source.contains("set beforeIdx to slide number") { return "\(ordinal)\(us)\(ordinal)" }
             if source.contains("return (slide number of current slide of front document) as text") { return String(ordinal) }
             return ""
@@ -426,6 +427,32 @@ struct LiveKeynoteMediaTests {
         try await Task.sleep(for: .seconds(1.1))
         await backend.clickerPressed(forward: true, at: Date(), source: .bridge)
         #expect(try await backend.poll().show?.buildPosition == 4)
+    }
+
+    /// Scripted steps leave a black screen up, so KeyPoint takes it away with a key press, and a
+    /// step then only brings the slide back.
+    @Test func clearingABlackScreenIsNotABuildStep() async throws {
+        let backend = self.backend
+        var keys: [CGKeyCode] = []
+        backend.keySender = { keys.append($0); return true }
+        _ = try await backend.poll()
+        try await backend.perform(.black(true), options: BackendOptions())
+        #expect(try await backend.poll().show?.overlay == .black)
+        try await backend.perform(.next, options: BackendOptions())
+        #expect(keys == [11, 11])
+        var show = try await backend.poll().show
+        #expect(show?.buildPosition == 0 && show?.overlay == ScreenOverlay.none)
+        try await backend.perform(.next, options: BackendOptions())
+        #expect(try await backend.poll().show?.buildPosition == 1)
+        try await backend.perform(.white(true), options: BackendOptions())
+        try await Task.sleep(for: .seconds(1.1)) // not the same click as the one above
+        await backend.clickerPressed(forward: true, at: Date(), source: .keyboard)
+        show = try await backend.poll().show
+        #expect(show?.buildPosition == 1 && show?.overlay == ScreenOverlay.none)
+        #expect(keys == [11, 11, 13]) // the clicker's own key press did it
+        try await backend.perform(.black(true), options: BackendOptions())
+        try await backend.perform(.gotoSlide(2), options: BackendOptions())
+        #expect(keys == [11, 11, 13, 11, 11])
     }
 
     @Test func pressStartsAnOnClickMovie() async throws {

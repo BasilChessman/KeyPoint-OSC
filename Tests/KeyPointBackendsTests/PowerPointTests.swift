@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import KeyPointBackends
@@ -49,6 +50,46 @@ import Testing
 
     @Test func appleScriptLiteralEscaping() {
         #expect(AS.literal(#"a "b" \c"#) == #""a \"b\" \\c""#)
+    }
+}
+
+/// Go to slide, with a scripted stand-in for PowerPoint.
+@Suite struct PowerPointGotoTests {
+    final class FakePowerPoint: ScriptRunning, @unchecked Sendable {
+        let slide: String
+        var ran: [String] = []
+        init(slide: String) { self.slide = slide }
+        func run(_ source: String) throws -> String {
+            ran.append(source)
+            return source.contains(Scripts.showSlideIndex) ? slide : ""
+        }
+    }
+
+    func goto(_ n: Int, from slide: String) throws -> [String] {
+        let fake = FakePowerPoint(slide: slide)
+        try PowerPointBackend(runner: fake, monitor: nil)
+            .performSync(.gotoSlide(n), options: BackendOptions(uiScriptingAllowed: false))
+        return Array(fake.ran.dropFirst())
+    }
+
+    @Test func restartsTheShowAtTheSlide() throws {
+        #expect(try goto(3, from: "5").first?.contains(Scripts.startRange(from: 3)) == true)
+        #expect(try goto(3, from: "3").isEmpty) // already there
+        // The "End of slide show" screen has no slide, but the show is still running.
+        #expect(try goto(3, from: "missing value").first?.contains(Scripts.startRange(from: 3)) == true)
+        #expect(try goto(3, from: "NOSHOW").first?.contains(Scripts.selectSlide(3)) == true)
+    }
+}
+
+@Suite struct AppMonitorTests {
+    /// macOS's lookup can briefly miss a running app; it only counts as gone when its process is.
+    @Test func trustsTheProcessOverAnEmptyLookup() throws {
+        let app = try #require(NSWorkspace.shared.runningApplications.first { AppMonitor.executable(of: $0.processIdentifier) != nil })
+        let monitor = AppMonitor.shared, id = "test.keypoint.\(UUID().uuidString)"
+        #expect(monitor.resolve(nil, bundleID: id) == nil)
+        #expect(monitor.resolve(app, bundleID: id) == app)
+        #expect(monitor.resolve(nil, bundleID: id) == app)
+        #expect(AppMonitor.executable(of: 99_999_999) == nil)
     }
 }
 
@@ -198,6 +239,48 @@ struct DumpScripts {
         #expect(builds.builds(slide: 2, slideCount: 2) != nil)
         #expect(builds.builds(slide: 2, slideCount: 3) == nil)
         #expect(PPTXBuilds.deck(deckPath: "/no/such.pptx") == nil)
+    }
+
+    static func zip(_ folder: URL, to archive: URL) throws {
+        let zip = Process()
+        zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zip.currentDirectoryURL = folder
+        zip.arguments = ["-qr", archive.path, "."]
+        try zip.run()
+        zip.waitUntilExit()
+        #expect(zip.terminationStatus == 0)
+    }
+
+    /// "Show [12].pptx" is a pattern to unzip, which also matches "Show 1.pptx".
+    @Test func deckNamesWithBrackets() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kp-zip-\(UUID().uuidString) [a]")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for (folder, name) in [("one", "Show 1"), ("both", "Show [12]"), ("star", "What*?")] {
+            let src = dir.appendingPathComponent(folder)
+            try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+            try Data(name.utf8).write(to: src.appendingPathComponent("x.txt"))
+            try Self.zip(src, to: dir.appendingPathComponent(name + ".pptx"))
+        }
+        for name in ["Show 1", "Show [12]", "What*?"] {
+            let data = try Zip.read("x.txt", from: dir.appendingPathComponent(name + ".pptx").path)
+            #expect(String(decoding: data, as: UTF8.self) == name)
+        }
+    }
+
+    @Test func listsAndReadsNonASCIINames() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kp-zip-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let data = dir.appendingPathComponent("src/Data")
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        let clips = ["Vidéo-9001.wav", "日本-9002.wav", "Plain-9003.wav"]
+        for name in clips { try Self.wav(milliseconds: 1500).write(to: data.appendingPathComponent(name)) }
+        let deck = dir.appendingPathComponent("Deck.key")
+        try Self.zip(dir.appendingPathComponent("src"), to: deck)
+        #expect(Set(try Zip.list(deck.path)).isSuperset(of: clips.map { "Data/" + $0 }))
+        for name in ["Vidéo.wav", "日本.wav", "Plain.wav"] {
+            #expect(KeynoteMedia.clip(deckPath: deck.path, fileName: name)?.fileDuration == 1500, "\(name)")
+        }
+        #expect(throws: (any Error).self) { try Zip.list(data.appendingPathComponent(clips[0]).path) }
     }
 
     static func makeDeck(trim: String) throws -> URL {

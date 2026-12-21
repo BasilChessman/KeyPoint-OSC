@@ -146,9 +146,91 @@ public final class UDPSender: @unchecked Sendable {
     private let lock = NSLock()
     private var sockets: [Int32: Int32] = [:] // address family -> fd
 
-    public init() {}
+    /// Looking up a host name can block for seconds (5 s for a `.local` name that's gone), so with
+    /// `resolvesInBackground` that happens on a queue of its own. Datagrams wait for the first
+    /// lookup; after that the known address is used, and refreshed now and then.
+    private let resolvesInBackground: Bool
+    private let resolver = DispatchQueue(label: "keypoint.udp.resolve")
+    private struct Name {
+        var address: String?
+        var error: UDPError?
+        var checked = Date.distantPast
+        var lookingUp = false
+        var waiting: [(data: Data, port: UInt16)] = []
+    }
+    private var names: [String: Name] = [:]
+    static let nameLifetime: TimeInterval = 60
+    static let failedNameLifetime: TimeInterval = 10
+    static let maxWaiting = 200
+
+    public init(resolvesInBackground: Bool = false) {
+        self.resolvesInBackground = resolvesInBackground
+    }
 
     public func send(_ data: Data, to host: String, port: UInt16) throws {
+        guard resolvesInBackground, !Self.isNumeric(host) else { return try sendNow(data, to: host, port: port) }
+        let (address, error): (String?, UDPError?) = lock.withLock {
+            var name = names[host] ?? Name()
+            let lifetime = name.address == nil ? Self.failedNameLifetime : Self.nameLifetime
+            if !name.lookingUp, Date().timeIntervalSince(name.checked) > lifetime {
+                name.lookingUp = true
+                resolver.async { [weak self] in self?.lookUp(host) }
+            }
+            if name.address == nil, name.error == nil, name.waiting.count < Self.maxWaiting { name.waiting.append((data, port)) }
+            names[host] = name
+            return (name.address, name.error)
+        }
+        if let address { return try sendNow(data, to: address, port: port) }
+        if let error { throw error }
+    }
+
+    private func lookUp(_ host: String) {
+        let result = Result { try Self.numericAddress(of: host) }
+        let (address, waiting): (String?, [(data: Data, port: UInt16)]) = lock.withLock {
+            var name = names[host] ?? Name()
+            switch result {
+            case .success(let address):
+                name.address = address
+                name.error = nil
+            case .failure(let error):
+                name.address = nil
+                name.error = error as? UDPError ?? UDPError(description: "\(error)")
+            }
+            name.checked = Date()
+            name.lookingUp = false
+            let waiting = name.waiting
+            name.waiting = []
+            names[host] = name
+            return (name.address, waiting)
+        }
+        guard let address else { return } // the next send reports the error
+        for item in waiting { try? sendNow(item.data, to: address, port: item.port) }
+    }
+
+    static func isNumeric(_ host: String) -> Bool {
+        var hints = addrinfo()
+        hints.ai_flags = AI_NUMERICHOST
+        var result: UnsafeMutablePointer<addrinfo>?
+        defer { if let result { freeaddrinfo(result) } }
+        return getaddrinfo(host, nil, &hints, &result) == 0
+    }
+
+    private static func numericAddress(of host: String) throws -> String {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_DGRAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        let rc = getaddrinfo(host, nil, &hints, &result)
+        guard rc == 0, let info = result else {
+            throw UDPError(description: "resolve \(host): \(String(cString: gai_strerror(rc)))")
+        }
+        defer { freeaddrinfo(result) }
+        var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        guard getnameinfo(info.pointee.ai_addr, info.pointee.ai_addrlen, &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0
+        else { throw UDPError(description: "resolve \(host): no usable address") }
+        return String(decoding: name.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    private func sendNow(_ data: Data, to host: String, port: UInt16) throws {
         var hints = addrinfo()
         hints.ai_socktype = SOCK_DGRAM
         hints.ai_protocol = IPPROTO_UDP

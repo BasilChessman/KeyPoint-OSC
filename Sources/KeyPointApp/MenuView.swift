@@ -139,7 +139,9 @@ private struct StatusHeader: View {
                 Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red).font(.caption)
             }
             if let show = engine.snapshot.show {
-                let count = engine.snapshot.active?.slideCount ?? 0
+                // Keynote's slide numbers leave out hidden slides, so its total has to as well.
+                let deck = engine.snapshot.active
+                let count = (engine.activeBackend == .keynote ? deck?.visibleSlideCount : deck?.slideCount) ?? 0
                 Label("\(show.presentationName): slide \(show.displaySlide) of \(count)\(stateSuffix(show))",
                       systemImage: "play.rectangle.fill")
                     .font(.callout)
@@ -316,6 +318,9 @@ private struct PerfectCueSection: View {
         }
         .onAppear(perform: load)
         .onDisappear(perform: apply)
+        // Also changed over OSC: without this, `apply` would put the old values back.
+        .onChange(of: engine.settings.perfectCueHost) { load() }
+        .onChange(of: engine.settings.perfectCuePort) { load() }
     }
 
     private func load() {

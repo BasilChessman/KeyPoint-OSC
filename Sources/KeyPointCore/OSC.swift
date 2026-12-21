@@ -36,8 +36,9 @@ public extension OSCArgument {
         switch self {
         case .int(let v): Int(v)
         case .int64(let v): Int(exactly: v)
-        case .float(let v): v.isFinite ? Int(v.rounded()) : nil
-        case .double(let v): v.isFinite ? Int(v.rounded()) : nil
+        // `exactly` because converting a number too big for Int (or not finite) traps.
+        case .float(let v): Int(exactly: v.rounded())
+        case .double(let v): Int(exactly: v.rounded())
         case .bool(let v): v ? 1 : 0
         case .string(let s): Int(s.trimmingCharacters(in: .whitespaces))
         default: nil

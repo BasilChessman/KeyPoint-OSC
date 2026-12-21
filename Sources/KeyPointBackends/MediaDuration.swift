@@ -242,7 +242,7 @@ enum PPTXMedia {
 
     private static func milliseconds(_ text: String?) -> Int {
         guard let text, let value = Double(text), value.isFinite, value > 0 else { return 0 }
-        return Int(value.rounded())
+        return Int(min(value, 1e12).rounded()) // capped: a huge value would trap
     }
 
     // MARK: Relationships and part paths
@@ -395,20 +395,49 @@ enum Zip {
         return data
     }
 
-    /// Entry names in the archive.
+    /// Entry names in the archive, from its central directory. (`unzip -Z1` replaces the bytes of
+    /// non-ASCII names with "?", so a movie called "Vidéo.mov" couldn't be found.)
     static func list(_ archive: String) throws -> [String] {
-        let pipe = Pipe()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        process.arguments = ["-Z1", archive]
-        process.standardOutput = pipe.fileHandleForWriting
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        try? pipe.fileHandleForWriting.close()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw Failed(entry: "", status: process.terminationStatus) }
-        return String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init)
+        let bad = Failed(entry: "", status: -1)
+        let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: archive))
+        defer { try? file.close() }
+        func read(at offset: UInt64, _ count: Int) throws -> [UInt8] {
+            try file.seek(toOffset: offset)
+            guard let data = try file.read(upToCount: count), data.count == count else { throw bad }
+            return [UInt8](data)
+        }
+        func number(_ b: [UInt8], _ at: Int, _ size: Int) -> UInt64 {
+            b[at..<(at + size)].reversed().reduce(0) { $0 << 8 | UInt64($1) }
+        }
+        // The end record is last, followed only by a comment of up to 64 KB.
+        let size = try file.seekToEnd()
+        let tailLength = Int(min(size, 22 + 65_535))
+        guard tailLength >= 22 else { throw bad }
+        let tailStart = size - UInt64(tailLength)
+        let tail = try read(at: tailStart, tailLength)
+        guard let end = stride(from: tailLength - 22, through: 0, by: -1).first(where: { number(tail, $0, 4) == 0x0605_4b50 })
+        else { throw bad }
+        var length = number(tail, end + 12, 4), offset = number(tail, end + 16, 4)
+        if length == 0xFFFF_FFFF || offset == 0xFFFF_FFFF { // over 4 GB: the real values are in the zip64 record
+            guard end >= 20, number(tail, end - 20, 4) == 0x0706_4b50 else { throw bad }
+            let record = try read(at: number(tail, end - 12, 8), 56)
+            guard number(record, 0, 4) == 0x0606_4b50 else { throw bad }
+            length = number(record, 40, 8)
+            offset = number(record, 48, 8)
+        }
+        guard length <= 64 << 20, offset <= size, length <= size - offset else { throw bad }
+        guard length > 0 else { return [] }
+        let directory = try read(at: offset, Int(length))
+        var names: [String] = []
+        var p = 0
+        while p + 46 <= directory.count, number(directory, p, 4) == 0x0201_4b50 {
+            let nameLength = Int(number(directory, p + 28, 2))
+            let rest = Int(number(directory, p + 30, 2)) + Int(number(directory, p + 32, 2)) // extra fields, comment
+            guard p + 46 + nameLength + rest <= directory.count else { throw bad }
+            names.append(String(decoding: directory[(p + 46)..<(p + 46 + nameLength)], as: UTF8.self))
+            p += 46 + nameLength + rest
+        }
+        return names
     }
 
     static func extract(_ entry: String, from archive: String, to file: URL) throws {
@@ -428,11 +457,19 @@ enum Zip {
             .replacingOccurrences(of: "?", with: "\\?")
     }
 
+    /// unzip also treats the archive's file name as a pattern: "Show [12].pptx" would read
+    /// "Show 1.pptx" next to it. Folder names are taken as they are.
+    static func escapeArchive(_ path: String) -> String {
+        let folder = (path as NSString).deletingLastPathComponent
+        let name = (path as NSString).lastPathComponent.map { "[*?".contains($0) ? "[\($0)]" : String($0) }.joined()
+        return (folder as NSString).appendingPathComponent(name)
+    }
+
     private static func unzip(pattern: String, _ archive: String, output: FileHandle) -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
         // -p: to stdout; -qq: quiet.
-        process.arguments = ["-p", "-qq", archive, pattern]
+        process.arguments = ["-p", "-qq", escapeArchive(archive), pattern]
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         return process

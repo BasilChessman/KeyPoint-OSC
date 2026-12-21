@@ -188,7 +188,7 @@ enum KeynoteFile {
 
     private static func ms(_ seconds: Double?) -> Int {
         guard let seconds, seconds.isFinite, seconds > 0 else { return 0 }
-        return Int((seconds * 1000).rounded())
+        return Int((min(seconds, 1e9) * 1000).rounded()) // capped: a huge value would trap
     }
 
     private static func ms(_ seconds: Float?) -> Int { ms(seconds.map(Double.init)) }
@@ -219,16 +219,15 @@ enum IWA {
         var out: [UInt64: (type: UInt32, payload: ArraySlice<UInt8>)] = [:]
         var p = 0
         while p < bytes.count {
-            let length = Int(try Proto.varint(bytes[...], at: &p))
-            guard length >= 0, bytes.count - p >= length else { throw Corrupt() }
+            let length = try Proto.length(bytes[...], at: &p)
+            guard bytes.count - p >= length else { throw Corrupt() }
             let info = try Proto.fields(bytes[p..<(p + length)])
             p += length
             guard let id = info.varint(1) else { throw Corrupt() }
             var first = true
             for message in info.all(2) {
                 let m = try Proto.fields(message)
-                let size = Int(m.varint(3) ?? 0)
-                guard size >= 0, bytes.count - p >= size else { throw Corrupt() }
+                guard let size = Int(exactly: m.varint(3) ?? 0), bytes.count - p >= size else { throw Corrupt() }
                 if first, let type = m.varint(1) {
                     out[id] = (UInt32(truncatingIfNeeded: type), bytes[p..<(p + size)])
                 }
@@ -244,7 +243,7 @@ enum Snappy {
     /// Decompresses one raw Snappy block (no framing).
     static func decompress(_ src: ArraySlice<UInt8>) throws -> [UInt8] {
         var p = src.startIndex
-        let expected = Int(try Proto.varint(src, at: &p))
+        let expected = try Proto.length(src, at: &p)
         guard expected <= 512 << 20 else { throw IWA.Corrupt() }
         var out: [UInt8] = []
         out.reserveCapacity(expected)
@@ -307,6 +306,12 @@ enum Proto {
             if x < 0x80 { return value }
             shift += 7
         }
+    }
+
+    /// A varint used as a size. Too big for Int means a damaged file (converting it would trap).
+    static func length(_ b: ArraySlice<UInt8>, at p: inout Int) throws -> Int {
+        guard let n = Int(exactly: try varint(b, at: &p)) else { throw IWA.Corrupt() }
+        return n
     }
 
     static func fields(_ b: ArraySlice<UInt8>) throws -> [ProtoField] {

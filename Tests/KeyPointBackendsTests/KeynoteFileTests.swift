@@ -86,6 +86,15 @@ import Testing
         #expect(!KeynoteFile.storedName("posterImage-9083.png", hasID: 9082))
     }
 
+    /// Sizes and times too big to convert would trap; a damaged file must just be unreadable.
+    @Test func hugeNumbersInADamagedFile() {
+        let huge: [UInt8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]
+        #expect(throws: (any Error).self) { try IWA.objects(huge) }
+        #expect(throws: (any Error).self) { try Snappy.decompress(huge[...]) }
+        let step = KeynoteBuildChunk(movieStart: true, automatic: false, withPrevious: false, delay: 1e300, duration: 0)
+        #expect(KeynoteFile.schedule([step], transition: 0).count == 1)
+    }
+
     @Test func rejectsGarbage() {
         #expect(throws: (any Error).self) { try IWA.decompress([0, 5, 0, 0, 1, 2]) }
         #expect(throws: (any Error).self) { try Snappy.decompress([10, 0x0A, 1][...]) } // copy before any output

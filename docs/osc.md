@@ -25,7 +25,7 @@ Legend: ✅ supported · ⚠️ supported with a caveat · ❌ not supported (ig
 | `slideshow/start/current` | ✅ | ✅ |
 | `slideshow/start/section [name]` | ✅ | ❌ |
 | `slideshow/end` | ✅ | ✅ |
-| `slideshow/black [0/1?]`, `slideshow/white [0/1?]` | ✅ | ⚠️ key press (needs Accessibility); state is tracked by KeyPoint, not read back |
+| `slideshow/black [0/1?]`, `slideshow/white [0/1?]` | ✅ | ⚠️ key press (needs Accessibility); state is tracked by KeyPoint, not read back. `next` and `previous` then only bring the slide back; `goto` and `start` bring it back and move |
 | `slideshow/laserpointer` | ❌ | ❌ |
 | `slideshow/pause`, `slideshow/resume` | ✅ | ❌ |
 | `media/play`, `pause`, `playpause`, `stop` | ✅ first media item on the current slide | ❌ |
@@ -36,6 +36,8 @@ Legend: ✅ supported · ⚠️ supported with a caveat · ❌ not supported (ig
 | `files/setpath`, `list`, `open`, `close`, `close/force`, `close/save` | ✅ needs "Allow file open/close" turned on in the menu on the Mac | ✅ same |
 | `actions/enable`, `actions/disable` | ✅ | ✅ |
 | `feedbacks/enable`, `disable`, `refresh` | ✅ | ✅ |
+
+`actions/disable` ignores everything except `actions/enable` and `/keypoint/ping`. During a show, `slideshow/start` restarts it in PowerPoint; in Keynote it jumps to the slide.
 
 Files: the active folder is relative to the home folder (default `Desktop/KeyPoint OSC`). Paths with `..`, `~` or subfolders in file names are rejected. `.pptx`, `.ppt` and `.key` files are listed, and each opens in the matching app. `files/close` refuses to close a presentation with unsaved changes; `close/force` discards them; `close/save` saves over the file first.
 
@@ -71,13 +73,13 @@ There are three limits:
 
 Media time (Keynote), **estimated only**: Keynote's scripting reports a slide's movie file name and loop setting, but not whether it's playing or where it is. KeyPoint reads the saved `.key` for the rest: the slide's build order (when the movie's Start Movie step runs: after the transition, on a click, or after/with another build, with delays and build durations), the movie's trims, and "Play movie across slides". It then runs a timer from that point and reports it as the position. A start on a click counts only clicks sent through KeyPoint (`next`), clicker keys pressed on this Mac (`/keypoint/keyboard/enable`), or PerfectCue presses reported by a PerfectCue bridge (`/keypoint/perfectcue/enable`). Until the estimated start, `state` is `notready` and `remaining` is the full playable length. This is not a live reading of the movie: pausing, skimming and clicks made on the Mac aren't seen. If the saved file doesn't match the open deck (unsaved changes) or can't be read, the timer starts when the slide appears and trims aren't applied. With several movies or audio clips on a slide, the values follow the one most recently started while it plays, then the next one still to start, then the last one. Once the movie should have ended, `state` is `stopped` and `remaining` is 0. For a looping movie, the timer starts again on each pass. `duration` is the measured length of the media file; `startpoint`/`endpoint` are the trim points. Media actions still aren't supported in Keynote.
 
-Under `/keypoint`, a slide without media sends `slideshow/media/state ""`. An unknown length sends `""` for the length values, so clients can clear them.
+Under `/keypoint`, a slide without media sends `slideshow/media/state ""`. An unknown length sends `""` for the length values, and unknown build values send `""` too, so clients can clear them.
 
 ## KeyPoint-only messages
 
 | Address | Direction | Meaning |
 |---|---|---|
-| `/keypoint/ping` | to KeyPoint | Replies `/keypoint/pong [version]` to the sender |
+| `/keypoint/ping` | to KeyPoint | Replies `/keypoint/pong [version]` to the sender, also while actions or feedback are off |
 | `/keypoint/app/select [auto\|powerpoint\|keynote]` | to KeyPoint | Which app to control |
 | `/keypoint/app [powerpoint\|keynote\|none]` | feedback | App in use |
 | `/keypoint/capabilities [JSON array]` | feedback | What the app in use supports (`navigate`, `gotoSlide`, `sections`, `media`, `blackWhite`, …) |

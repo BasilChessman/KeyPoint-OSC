@@ -51,12 +51,23 @@ public final class FeedbackPublisher {
         lastSent.removeAll()
     }
 
+    /// Also forget the last snapshot, while nobody is listening: the next update then sends the
+    /// full state without events for changes that happened in the meantime.
+    public func reset() {
+        lastSent.removeAll()
+        previous = nil
+    }
+
     /// Messages to send for a new snapshot: events first, then changed state.
     public func update(_ snapshot: BackendSnapshot, context: FeedbackContext) -> [OSCMessage] {
         let transitions = previous.map { events(from: $0, to: snapshot) } ?? []
         if previous?.show != nil && snapshot.show == nil {
             // Show-only feedback is resent in full when the next show starts.
             lastSent = lastSent.filter { !$0.key.hasPrefix(prefix + "/slideshow/") || $0.key == prefix + "/slideshow/state" }
+        }
+        if let old = previous?.show, let new = snapshot.show, old.presentationName != new.presentationName {
+            // One show directly after another: clients clear everything on the slideshow_end event.
+            lastSent = lastSent.filter { !$0.key.hasPrefix(prefix + "/slideshow/") }
         }
         if extended, previous?.show?.media != nil, snapshot.show?.media == nil {
             // Clients clear media values on the empty state, so resend them all for the next clip.
@@ -103,7 +114,11 @@ public final class FeedbackPublisher {
             add("capabilities", .string(JSONValue.array(Capability.allCases.filter(caps.contains).map { .string($0.rawValue) }).serialized()))
         }
 
-        guard let pres = snap.active else { return out }
+        guard let pres = snap.active else {
+            // Also when the app quit or the presentation closed during a show.
+            add("slideshow/state", .string(ShowState.edit.rawValue))
+            return out
+        }
         add("presentation/name", .string(pres.name.oscASCII), utf8(pres.name))
         add("presentation/slides/count", .int(Int32(clamping: pres.slideCount)))
         add("presentation/slides/count/visible", .int(Int32(clamping: pres.visibleSlideCount)))
@@ -127,6 +142,13 @@ public final class FeedbackPublisher {
             }
         } else if let pos = show.buildPosition, caps.contains(.buildPosition) {
             add("slideshow/builds/position", .int(Int32(clamping: pos)))
+        }
+        if extended {
+            // Not known on this slide: clear what's left over from the previous one.
+            let countKnown = show.buildCount != nil, positionKnown = show.buildPosition != nil
+            if caps.contains(.buildCount), !countKnown { add("slideshow/builds/count", .string("")) }
+            if caps.contains(.buildPosition), !positionKnown { add("slideshow/builds/position", .string("")) }
+            if caps.contains(.buildCount), !countKnown || !positionKnown { add("slideshow/builds/remaining", .string("")) }
         }
 
         if let notes = show.notes, caps.contains(.notes) {

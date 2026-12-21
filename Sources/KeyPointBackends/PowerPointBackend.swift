@@ -172,7 +172,7 @@ public final class PowerPointBackend: SlideBackend, @unchecked Sendable {
             try gotoSlide(try firstSlide(ofSection: name), options: options)
         case .hideSlide(let n), .unhideSlide(let n):
             let hide = if case .hideSlide = action { true } else { false }
-            _ = try script(Scripts.setHidden(slide: n, hidden: hide))
+            if try script(Scripts.setHidden(slide: n, hidden: hide)) == "RANGE" { throw BackendError.notFound("slide \(n)") }
             structureCache.removeAll()
         case .startShow(let from):
             try startShow(from: from, options: options)
@@ -278,12 +278,12 @@ public final class PowerPointBackend: SlideBackend, @unchecked Sendable {
     /// Accessibility, restart with a range that begins at the slide.
     private func gotoSlide(_ n: Int, options: BackendOptions) throws {
         let inShow = try script(Scripts.showSlideIndex)
-        guard let current = Int(inShow) else {
+        guard inShow != "NOSHOW" else {
             // Not in a show: just select the slide in the editor.
             _ = try script(Scripts.selectSlide(n))
             return
         }
-        if current == n { return }
+        if Int(inShow) == n { return }
         try startShow(from: n, options: options)
     }
 
@@ -630,6 +630,7 @@ enum Scripts {
         """
     }
 
+    /// The show's slide, "NOSHOW", or "missing value" on the black "End of slide show" screen.
     static let showSlideIndex = """
         if (count of slide show windows) = 0 then return "NOSHOW"
         return (slide index of slide of slideshow view of slide show window 1) as text

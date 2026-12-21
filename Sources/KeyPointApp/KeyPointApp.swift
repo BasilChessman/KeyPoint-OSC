@@ -53,7 +53,7 @@ struct KeyPointApp: App {
         let engine = Engine(
             backends: [PowerPointBackend(), KeynoteBackend()],
             settings: SettingsStore.load(),
-            sink: UDPSender(),
+            sink: UDPSender(resolvesInBackground: true),
             version: "KeyPoint OSC \(version)",
             keyboard: KeyboardClickerMonitor(),
             onSettingsChange: { SettingsStore.save($0) })
